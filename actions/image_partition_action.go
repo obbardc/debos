@@ -1186,17 +1186,7 @@ func (i *ImagePartitionAction) Verify(context *debos.Context) error { //nolint:c
 		}
 	}
 
-	// Calculate the size based on the unit (binary or decimal)
-	// binary units are multiples of 1024 - KiB, MiB, GiB, TiB, PiB
-	// decimal units are multiples of 1000 - KB, MB, GB, TB, PB
-	var getSizeValueFunc func(size string) (int64, error)
-	if regexp.MustCompile(`^[0-9.]+[kmgtp]ib+$`).MatchString(strings.ToLower(i.ImageSize)) {
-		getSizeValueFunc = units.RAMInBytes
-	} else {
-		getSizeValueFunc = units.FromHumanSize
-	}
-
-	size, err := getSizeValueFunc(i.ImageSize)
+	size, err := parseSize(i.ImageSize)
 	if err != nil {
 		return fmt.Errorf("failed to parse image size %s: %w", i.ImageSize, err)
 	}
@@ -1204,4 +1194,18 @@ func (i *ImagePartitionAction) Verify(context *debos.Context) error { //nolint:c
 	i.size = size
 
 	return nil
+}
+
+var binarySizeRegexp = regexp.MustCompile(`^[0-9.]+[kmgtp]ib+$`)
+
+// parseSize parses a human-readable size. Binary units (KiB, MiB, GiB, TiB,
+// PiB) are multiples of 1024, decimal units (KB, MB, GB, TB, PB) are
+// multiples of 1000.
+func parseSize(size string) (int64, error) {
+	getSizeValueFunc := units.FromHumanSize
+	if binarySizeRegexp.MatchString(strings.ToLower(size)) {
+		getSizeValueFunc = units.RAMInBytes
+	}
+
+	return getSizeValueFunc(size)
 }
