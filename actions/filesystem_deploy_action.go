@@ -57,20 +57,34 @@ func NewFilesystemDeployAction() *FilesystemDeployAction {
 	return fd
 }
 
-func (fd *FilesystemDeployAction) setupFSTab(context *debos.Context) (err error) {
+func (fd *FilesystemDeployAction) setupFSTab(context *debos.Context) error {
 	if context.ImageFSTab.Len() == 0 {
 		return errors.New("fstab not generated, missing image-partition action?")
 	}
 
+	return writeFSTab(context.Rootdir, &context.ImageFSTab)
+}
+
+func (fd *FilesystemDeployAction) setupKernelCmdline(context *debos.Context) error {
+	args := []string{context.ImageKernelRoot}
+	if fd.AppendKernelCmdline != "" {
+		args = append(args, fd.AppendKernelCmdline)
+	}
+
+	return appendKernelCmdline(context.Rootdir, args...)
+}
+
+// writeFSTab writes fstab to /etc/fstab of rootdir, replacing any existing
+// one.
+func writeFSTab(rootdir string, fstab io.Reader) (err error) {
 	log.Print("Setting up /etc/fstab")
 
-	err = os.MkdirAll(path.Join(context.Rootdir, "etc"), 0o755)
+	err = os.MkdirAll(path.Join(rootdir, "etc"), 0o755)
 	if err != nil {
 		return fmt.Errorf("couldn't create etc in image: %w", err)
 	}
 
-	fstab := path.Join(context.Rootdir, "etc/fstab")
-	f, err := os.OpenFile(fstab, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(path.Join(rootdir, "etc/fstab"), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return fmt.Errorf("couldn't open /etc/fstab: %w", err)
 	}
@@ -80,7 +94,7 @@ func (fd *FilesystemDeployAction) setupFSTab(context *debos.Context) (err error)
 		}
 	}()
 
-	_, err = io.Copy(f, &context.ImageFSTab)
+	_, err = io.Copy(f, fstab)
 	if err != nil {
 		return fmt.Errorf("couldn't write /etc/fstab: %w", err)
 	}
@@ -88,16 +102,15 @@ func (fd *FilesystemDeployAction) setupFSTab(context *debos.Context) (err error)
 	return nil
 }
 
-func (fd *FilesystemDeployAction) setupKernelCmdline(context *debos.Context) (err error) {
-	var cmdline []string
-
+// appendKernelCmdline appends args to /etc/kernel/cmdline of rootdir.
+func appendKernelCmdline(rootdir string, args ...string) (err error) {
 	log.Print("Setting up /etc/kernel/cmdline")
 
-	err = os.MkdirAll(path.Join(context.Rootdir, "etc", "kernel"), 0o755)
+	err = os.MkdirAll(path.Join(rootdir, "etc", "kernel"), 0o755)
 	if err != nil {
 		return fmt.Errorf("couldn't create etc/kernel in image: %w", err)
 	}
-	path := path.Join(context.Rootdir, "etc/kernel/cmdline")
+	path := path.Join(rootdir, "etc/kernel/cmdline")
 	current, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("couldn't read /etc/kernel/cmdline: %w", err)
@@ -112,12 +125,7 @@ func (fd *FilesystemDeployAction) setupKernelCmdline(context *debos.Context) (er
 		}
 	}()
 
-	cmdline = append(cmdline, strings.TrimSpace(string(current)))
-	cmdline = append(cmdline, context.ImageKernelRoot)
-
-	if fd.AppendKernelCmdline != "" {
-		cmdline = append(cmdline, fd.AppendKernelCmdline)
-	}
+	cmdline := append([]string{strings.TrimSpace(string(current))}, args...)
 
 	_, err = f.WriteString(strings.Join(cmdline, " ") + "\n")
 	if err != nil {
