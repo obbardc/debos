@@ -91,6 +91,8 @@ from this check and are ignored, which allows defining reusable YAML anchors:
 
 - filesystem-deploy -- https://godoc.org/github.com/go-debos/debos/actions#hdr-FilesystemDeploy_Action
 
+- image-assemble -- https://godoc.org/github.com/go-debos/debos/actions#hdr-ImageAssemble_Action
+
 - image-filesystem -- https://godoc.org/github.com/go-debos/debos/actions#hdr-ImageFilesystem_Action
 
 - image-partition -- https://godoc.org/github.com/go-debos/debos/actions#hdr-ImagePartition_Action
@@ -197,6 +199,8 @@ func (y *YamlAction) UnmarshalYAML(unmarshal func(any) error) error {
 		y.Action = &ImagePartitionAction{}
 	case "image-filesystem":
 		y.Action = &ImageFilesystemAction{}
+	case "image-assemble":
+		y.Action = &ImageAssembleAction{}
 	case "install-deb":
 		y.Action = NewInstallDebAction()
 	case "filesystem-deploy":
