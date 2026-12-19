@@ -27,7 +27,7 @@ Mandatory properties:
 
 - partitiontype -- partition table type. Currently only 'gpt' and 'msdos'
 partition tables are supported. For 'msdos', at most 4 primary partitions are
-supported.
+supported: extended and logical partitions are not supported yet.
 
 - partitions -- list of partitions, at least one partition is needed.
 Partitions are numbered in the order they are listed. Partition properties are
@@ -76,6 +76,10 @@ the image name. May only be used for GPT partitions.
 action, including the GPT partition type identifiers.
 
 - partuuid -- GPT partition UUID string.
+
+Unlike in the image-partition action, offsets can't be given as percentages of
+the disk size, and the 'flags' and 'partattrs' properties of partitions are not
+supported yet. They are refused rather than ignored.
 
 	# Example: assemble the ESP and root filesystem images
 	- action: image-assemble
@@ -129,6 +133,11 @@ type AssemblePartition struct {
 	PartType  string
 	PartUUID  string
 
+	// Refused until they are supported, so recipes written for
+	// image-partition don't silently lose them
+	Flags     []string
+	PartAttrs []string
+
 	source string // Path of the image relative to the artifact directory
 	start  int64
 	end    int64 // Zero if it depends on the size of the image
@@ -150,6 +159,13 @@ type ImageAssembleAction struct {
 // parseOffset parses a human-readable size, or a number of sectors with an
 // 's' suffix.
 func parseOffset(offset string, sectorSize int64) (int64, error) {
+	// TODO: support percentages of the disk size, as image-partition does
+	// through parted. They need the disk size, which defaults to a size
+	// computed from the partitions.
+	if strings.HasSuffix(offset, "%") {
+		return 0, fmt.Errorf("offset %s: percentages are not supported yet", offset)
+	}
+
 	if sectors, ok := strings.CutSuffix(offset, "s"); ok {
 		n, err := strconv.ParseInt(sectors, 10, 64)
 		if err != nil {
@@ -182,6 +198,15 @@ func (a *ImageAssembleAction) tableSize(sectorSize int64) (int64, int64) {
 
 func (p *AssemblePartition) verify(context *debos.Context, partitionType string, sectorSize int64) error {
 	var err error
+
+	// TODO: support flags and partattrs, e.g. with sfdisk's attrs= field
+	// for GPT and the bootable field for msdos.
+	if len(p.Flags) > 0 {
+		return errors.New("partition flags are not supported yet")
+	}
+	if len(p.PartAttrs) > 0 {
+		return errors.New("partition attributes are not supported yet")
+	}
 
 	if p.Start == "" {
 		return errors.New("partition missing start")
@@ -250,6 +275,12 @@ func (p *AssemblePartition) verify(context *debos.Context, partitionType string,
 			if _, err := hex.DecodeString(p.PartType); err != nil || len(p.PartType) != 2 {
 				return fmt.Errorf("incorrect partition type %s, should be 2 hexadecimal characters", p.PartType)
 			}
+			// TODO: support extended and logical partitions, see the
+			// partition count check in Verify.
+			switch strings.ToLower(p.PartType) {
+			case "05", "0f", "85":
+				return fmt.Errorf("extended partition type %s is not supported yet", p.PartType)
+			}
 		}
 	}
 
@@ -281,8 +312,13 @@ func (a *ImageAssembleAction) Verify(context *debos.Context) error {
 			}
 			a.DiskID = "0x" + a.DiskID
 		}
+		// TODO: support more partitions through an extended partition
+		// holding logical ones. Unlike image-partition, the extended
+		// partition should be given in the recipe rather than added
+		// implicitly, so the layout stays exactly as written.
 		if len(a.Partitions) > 4 {
-			return errors.New("at most 4 partitions are supported for msdos partition tables")
+			return errors.New("at most 4 partitions are supported for msdos partition tables, " +
+				"extended and logical partitions are not supported yet")
 		}
 	default:
 		return fmt.Errorf("only GPT and MSDOS partition types are supported, not %s", a.PartitionType)

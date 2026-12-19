@@ -109,6 +109,34 @@ func TestImageAssembleVerify(t *testing.T) {
 			err: "at most 4 partitions",
 		},
 		{
+			name:   "percentage start",
+			action: gpt(actions.AssemblePartition{Image: "esp", Start: "0%"}),
+			err:    "percentages are not supported yet",
+		},
+		{
+			name:   "percentage end",
+			action: gpt(actions.AssemblePartition{Image: "root", Start: "65MiB", End: "100%"}),
+			err:    "percentages are not supported yet",
+		},
+		{
+			name:   "flags",
+			action: gpt(actions.AssemblePartition{Image: "esp", Start: "1MiB", Flags: []string{"boot"}}),
+			err:    "partition flags are not supported yet",
+		},
+		{
+			name:   "partattrs",
+			action: gpt(actions.AssemblePartition{Image: "esp", Start: "1MiB", PartAttrs: []string{"2"}}),
+			err:    "partition attributes are not supported yet",
+		},
+		{
+			name: "msdos extended partition",
+			action: actions.ImageAssembleAction{
+				ImageName: "disk.img", PartitionType: "msdos",
+				Partitions: []actions.AssemblePartition{{Start: "1MiB", End: "2MiB", PartType: "0F"}},
+			},
+			err: "extended partition type 0F is not supported yet",
+		},
+		{
 			name:   "image overwrites a filesystem image",
 			action: actions.ImageAssembleAction{ImageName: "esp.img", PartitionType: "gpt", Partitions: []actions.AssemblePartition{{Image: "esp", Start: "1MiB"}}},
 			err:    "would overwrite image esp",
