@@ -1,5 +1,5 @@
 {{- $sectorsize := or .sectorsize "512" -}}
-{{- $erofs := or .erofs "true" -}}
+{{- $erofs := or .erofs "false" -}}
 architecture: amd64
 sectorsize: {{ $sectorsize }}
 
