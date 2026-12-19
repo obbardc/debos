@@ -101,6 +101,7 @@ RUN apt-get update && \
         debootstrap \
         dosfstools \
         e2fsprogs \
+        erofs-utils \
         f2fs-tools \
         fdisk \
         libostree-1-1 \
@@ -109,6 +110,7 @@ RUN apt-get update && \
         pkg-config \
         qemu-user-binfmt \
         qemu-utils \
+        squashfs-tools \
         systemd \
         systemd-container \
         systemd-resolved \
