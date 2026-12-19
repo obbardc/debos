@@ -1,0 +1,149 @@
+{{- $sectorsize := or .sectorsize "512" -}}
+{{- $erofs := or .erofs "true" -}}
+architecture: amd64
+sectorsize: {{ $sectorsize }}
+
+actions:
+  - action: run
+    description: Create a test root filesystem
+    chroot: false
+    command: |
+      set -e
+      mkdir -p ${ROOTDIR}/etc ${ROOTDIR}/boot/efi/EFI/BOOT ${ROOTDIR}/usr/share/test
+      echo test-host > ${ROOTDIR}/etc/hostname
+      echo bootloader > ${ROOTDIR}/boot/efi/EFI/BOOT/BOOTX64.EFI
+      echo owned > ${ROOTDIR}/usr/share/test/owned
+      chown 1234:5678 ${ROOTDIR}/usr/share/test/owned
+      chmod 0640 ${ROOTDIR}/usr/share/test/owned
+      ln -s ../../../etc/hostname ${ROOTDIR}/usr/share/test/link
+      ln ${ROOTDIR}/etc/hostname ${ROOTDIR}/usr/share/test/hardlink
+
+  - action: image-filesystem
+    description: Create filesystem images
+    images:
+      - name: esp
+        fs: vfat
+        size: 320MiB
+        source: /boot/efi
+        fsuuid: 1234ABCD
+      - name: root
+        destination: rootfs.img
+        fs: ext4
+        size: 64MiB
+        fsuuid: 3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11
+      - name: data
+        fs: btrfs
+        size: 128MiB
+        source: /usr/share/test
+      - name: ro
+        fs: squashfs
+        source: /usr
+{{- if eq $erofs "true" }}
+      - name: ro-erofs
+        fs: erofs
+        source: /usr
+{{- end }}
+
+  - action: run
+    description: Check the filesystem images
+    chroot: false
+    command: |
+      set -ex
+      cd ${ARTIFACTDIR}
+      export MTOOLS_SKIP_CHECK=1
+
+      # ext4: contents, ownership, permissions and links are kept
+      e2fsck -fn rootfs.img
+      test "$(debugfs -R 'cat /etc/hostname' rootfs.img)" = "test-host"
+      debugfs -R 'stat /usr/share/test/owned' rootfs.img | grep -E 'User: +1234 +Group: +5678'
+      debugfs -R 'stat /usr/share/test/owned' rootfs.img | grep -E 'Mode: +0640'
+      debugfs -R 'stat /usr/share/test/link' rootfs.img | grep 'Fast link dest: "../../../etc/hostname"'
+      debugfs -R 'stat /etc/hostname' rootfs.img | grep -E 'Links: 2'
+      test "$(blkid -o value -s UUID rootfs.img)" = "3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11"
+      test "$(blkid -o value -s LABEL rootfs.img)" = "root"
+
+      # vfat: filled from /boot/efi only
+      fsck.vfat -n esp.img
+      test "$(mtype -i esp.img ::/EFI/BOOT/BOOTX64.EFI)" = "bootloader"
+      test "$(blkid -o value -s UUID esp.img)" = "1234-ABCD"
+      test "$(blkid -o value -s LABEL esp.img)" = "esp"
+      if mdir -i esp.img ::/etc; then exit 1; fi
+
+      # btrfs: filled from /usr/share/test
+      btrfs check data.img
+      test "$(blkid -o value -s LABEL data.img)" = "data"
+
+      # squashfs: sized to fit, with ownership kept
+      unsquashfs -lln ro.img /share/test/owned | grep -E '^-rw-r----- 1234/5678 '
+      test "$(unsquashfs -cat ro.img /share/test/owned)" = "owned"
+{{- if eq $erofs "true" }}
+
+      # erofs
+      fsck.erofs ro-erofs.img
+      test "$(blkid -o value -s LABEL ro-erofs.img)" = "ro-erofs"
+{{- end }}
+
+  - action: image-assemble
+    description: Assemble the disk image
+    imagename: disk.img
+    partitiontype: gpt
+    diskid: 12345678-1234-1234-1234-123456789012
+    partitions:
+      - image: esp
+        parttype: esp
+        partuuid: 7ba1b99d-7942-450a-921b-f394a0a065af
+        start: 1MiB
+      - image: root
+        partlabel: rootfs
+        parttype: root
+        partuuid: 87654321-1234-5678-9012-345678901234
+        start: 321MiB
+        end: 512MiB
+      - image: data
+        start: 512MiB
+      - image: ro
+        start: 640MiB
+      - partlabel: reserved
+        start: 700MiB
+        end: 708MiB
+
+  - action: run
+    description: Check the disk image
+    postprocess: true
+    command: |
+      set -ex
+
+      # Partition table: offsets, sizes and identifiers as given
+      table="$(sfdisk --sector-size {{ $sectorsize }} -J disk.img)"
+      echo "$table" | jq -e '.partitiontable.label == "gpt"'
+      echo "$table" | jq -e '.partitiontable.id == "12345678-1234-1234-1234-123456789012"'
+      echo "$table" | jq -e '.partitiontable.partitions | length == 5'
+      part() { echo "$table" | jq -r ".partitiontable.partitions[$1].$2"; }
+      test "$(part 0 type)" = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+      test "$(part 0 uuid)" = "7BA1B99D-7942-450A-921B-F394A0A065AF"
+      test "$(part 0 name)" = "esp"
+      test "$(part 1 type)" = "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709"
+      test "$(part 1 name)" = "rootfs"
+      test "$(part 4 name)" = "reserved"
+      check_part() {
+        test "$(( $(part $1 start) * {{ $sectorsize }} ))" = "$(( $2 * 1048576 ))"
+        test "$(( $(part $1 size) * {{ $sectorsize }} ))" = "$(( $3 ))"
+      }
+      check_part 0 1 $((320 * 1048576))
+      check_part 1 321 $((191 * 1048576))
+      check_part 2 512 $((128 * 1048576))
+      check_part 3 640 $(( ($(stat -c %s ro.img) + {{ $sectorsize }} - 1) / {{ $sectorsize }} * {{ $sectorsize }} ))
+      check_part 4 700 $((8 * 1048576))
+      # The image ends 1MiB after the last partition
+      test "$(stat -c %s disk.img)" = "$((709 * 1048576))"
+
+      # Each partition starts with an exact copy of its image
+      cmp -n "$(stat -c %s esp.img)" esp.img disk.img 0 $((1 * 1048576))
+      cmp -n "$(stat -c %s rootfs.img)" rootfs.img disk.img 0 $((321 * 1048576))
+      cmp -n "$(stat -c %s data.img)" data.img disk.img 0 $((512 * 1048576))
+      cmp -n "$(stat -c %s ro.img)" ro.img disk.img 0 $((640 * 1048576))
+
+      # The images are sparse
+      for img in disk.img esp.img rootfs.img data.img; do
+        test "$(du -B1 $img | cut -f1)" -lt "$(( $(stat -c %s $img) / 2 ))"
+      done
