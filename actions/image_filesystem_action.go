@@ -13,10 +13,15 @@ Ownership, permissions, special files and extended attributes of the files
 are kept on filesystems which support them. The filesystems are created for
 disks with the sector size of the recipe.
 
+The images which have a mountpoint are set up for the 'filesystem-deploy'
+action, which writes '/etc/fstab' and the root filesystem, i.e. the image with
+the mountpoint '/', to '/etc/kernel/cmdline' in the target filesystem. As these
+files are part of the images, 'filesystem-deploy' has to come before this
+action in the recipe. Actions in between can use them, e.g. to install a kernel
+with the right command line.
+
 	# Yaml syntax:
 	- action: image-filesystem
-	  setup-fstab: bool
-	  setup-kernel-cmdline: bool
 	  images:
 	    <list of images>
 
@@ -24,17 +29,6 @@ Mandatory properties:
 
 - images -- list of filesystem images to create, at least one is needed.
 Image properties are described below.
-
-Optional properties:
-
-- setup-fstab -- generate '/etc/fstab' in the target filesystem from the
-mountpoints of the images, before the images are created. If an existing
-'/etc/fstab' is present, it is overwritten. Only done if at least one image
-has a mountpoint. By default is 'true'.
-
-- setup-kernel-cmdline -- add the root filesystem, i.e. the image with the
-mountpoint '/', to '/etc/kernel/cmdline' in the target filesystem. By default
-is 'true'.
 
 	# Yaml syntax for the images list:
 	  images:
@@ -81,6 +75,7 @@ image gets an entry in '/etc/fstab' using its filesystem UUID, which is
 generated if 'fsuuid' isn't set. The mountpoint directory is created in the
 target filesystem if it doesn't exist. Must be unique. Not supported for
 'squashfs', which has no UUID.
+Mountpoints are only supported in one image-filesystem action of a recipe.
 
 - options -- list of options to be added to the entry of the image in
 '/etc/fstab'. Only allowed if 'mountpoint' is set.
@@ -101,6 +96,8 @@ command, after the arguments debos sets itself.
 
 	# Example: ESP and root filesystem images, with /etc/fstab and
 	# /etc/kernel/cmdline set up for them
+	- action: filesystem-deploy
+
 	- action: image-filesystem
 	  images:
 	    - name: esp
@@ -166,14 +163,7 @@ func (img *FilesystemImage) UnmarshalYAML(unmarshal func(any) error) error {
 type ImageFilesystemAction struct {
 	debos.BaseAction `yaml:",inline"`
 
-	SetupFSTab         bool `yaml:"setup-fstab"`
-	SetupKernelCmdline bool `yaml:"setup-kernel-cmdline"`
-	Images             []FilesystemImage
-}
-
-// NewImageFilesystemAction returns a new ImageFilesystemAction.
-func NewImageFilesystemAction() *ImageFilesystemAction {
-	return &ImageFilesystemAction{SetupFSTab: true, SetupKernelCmdline: true}
+	Images []FilesystemImage
 }
 
 func isFatFS(fs string) bool {
@@ -331,7 +321,7 @@ func (a *ImageFilesystemAction) Verify(context *debos.Context) error {
 		})
 	}
 
-	return nil
+	return a.setupFSTab(context)
 }
 
 func (img *FilesystemImage) mkfsCommand(source, dest string, sectorSize int) []string {
@@ -645,16 +635,21 @@ func generateFSTab(images []FilesystemImage) string {
 	return fstab.String()
 }
 
-// setupMountpoints picks the UUIDs of the images with a mountpoint, creates
-// the mountpoints and sets up /etc/fstab and /etc/kernel/cmdline in the
-// target filesystem, which must happen before the images are created.
-func (a *ImageFilesystemAction) setupMountpoints(context *debos.Context) error {
+// setupFSTab picks the filesystem UUIDs of the images with a mountpoint and
+// sets up the /etc/fstab entries and root= kernel argument for them, which
+// filesystem-deploy writes into the target filesystem. That happens before
+// this action runs, as the files are part of the images, so it is done here
+// rather than in Run. The UUIDs picked when Verify runs on the host aren't
+// used, as Verify runs again in the fake machine.
+func (a *ImageFilesystemAction) setupFSTab(context *debos.Context) error {
 	var root *FilesystemImage
+	mounted := false
 	for idx := range a.Images {
 		img := &a.Images[idx]
 		if img.Mountpoint == "" {
 			continue
 		}
+		mounted = true
 
 		if img.FSUUID == "" {
 			id, err := img.generateUUID()
@@ -664,25 +659,39 @@ func (a *ImageFilesystemAction) setupMountpoints(context *debos.Context) error {
 			img.FSUUID = id
 		}
 
-		mountpoint := path.Join(context.Rootdir, img.Mountpoint)
-		if err := os.MkdirAll(mountpoint, 0o755); err != nil {
-			return fmt.Errorf("failed to create mountpoint %s: %w", img.Mountpoint, err)
-		}
-
 		if img.Mountpoint == "/" {
 			root = img
 		}
 	}
 
-	if fstab := generateFSTab(a.Images); a.SetupFSTab && fstab != "" {
-		if err := writeFSTab(context.Rootdir, strings.NewReader(fstab)); err != nil {
-			return err
-		}
+	if !mounted {
+		return nil
 	}
 
-	if a.SetupKernelCmdline && root != nil {
-		if err := appendKernelCmdline(context.Rootdir, "root=UUID="+root.fstabUUID()); err != nil {
-			return err
+	// TODO: Generate /etc/fstab from the images of all image-filesystem
+	// actions, to support mountpoints in more than one of them.
+	if context.ImageFSTab.Len() > 0 {
+		return errors.New("mountpoints are only supported in one image-filesystem action")
+	}
+
+	context.ImageFSTab.WriteString(generateFSTab(a.Images))
+	if root != nil {
+		context.ImageKernelRoot = "root=UUID=" + root.fstabUUID()
+	}
+
+	return nil
+}
+
+// createMountpoints creates the mountpoints of the images in the target
+// filesystem, so that they are in the images they are mounted on.
+func (a *ImageFilesystemAction) createMountpoints(context *debos.Context) error {
+	for _, img := range a.Images {
+		if img.Mountpoint == "" {
+			continue
+		}
+
+		if err := os.MkdirAll(path.Join(context.Rootdir, img.Mountpoint), 0o755); err != nil {
+			return fmt.Errorf("failed to create mountpoint %s: %w", img.Mountpoint, err)
 		}
 	}
 
@@ -691,7 +700,7 @@ func (a *ImageFilesystemAction) setupMountpoints(context *debos.Context) error {
 
 // Run creates the filesystem images.
 func (a *ImageFilesystemAction) Run(context *debos.Context) error {
-	if err := a.setupMountpoints(context); err != nil {
+	if err := a.createMountpoints(context); err != nil {
 		return err
 	}
 

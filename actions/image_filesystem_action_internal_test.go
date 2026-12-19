@@ -26,56 +26,53 @@ func TestImageFilesystemGenerateFSTab(t *testing.T) {
 		generateFSTab(images))
 }
 
-func TestImageFilesystemSetupMountpoints(t *testing.T) {
-	rootdir := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(rootdir, "etc", "kernel"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(rootdir, "etc", "fstab"), []byte("# UNCONFIGURED FSTAB\n"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(rootdir, "etc", "kernel", "cmdline"), []byte("quiet\n"), 0o644))
-
-	context := &debos.Context{CommonContext: &debos.CommonContext{Rootdir: rootdir}}
-	action := NewImageFilesystemAction()
-	action.Images = []FilesystemImage{
+func TestImageFilesystemSetupFSTab(t *testing.T) {
+	context := &debos.Context{CommonContext: &debos.CommonContext{}}
+	action := ImageFilesystemAction{Images: []FilesystemImage{
 		{Name: "root", FS: "ext4", Mountpoint: "/", Fsck: true},
 		{Name: "esp", FS: "vfat", Mountpoint: "/boot/efi", Fsck: true},
 		{Name: "ro", FS: "squashfs", Source: "/usr"},
-	}
-	require.NoError(t, action.setupMountpoints(context))
+	}}
+	require.NoError(t, action.setupFSTab(context))
 
 	// UUIDs are generated in the form mkfs takes them
 	require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, action.Images[0].FSUUID)
 	require.Regexp(t, `^[0-9a-f]{8}$`, action.Images[1].FSUUID)
 	require.Empty(t, action.Images[2].FSUUID)
 
-	require.DirExists(t, filepath.Join(rootdir, "boot", "efi"))
-
-	fstab, err := os.ReadFile(filepath.Join(rootdir, "etc", "fstab"))
-	require.NoError(t, err)
-	require.Equal(t, generateFSTab(action.Images), string(fstab))
-
-	cmdline, err := os.ReadFile(filepath.Join(rootdir, "etc", "kernel", "cmdline"))
-	require.NoError(t, err)
-	require.Equal(t, "quiet root=UUID="+action.Images[0].FSUUID+"\n", string(cmdline))
-
-	t.Run("disabled", func(t *testing.T) {
-		rootdir := t.TempDir()
-		context := &debos.Context{CommonContext: &debos.CommonContext{Rootdir: rootdir}}
-		action := ImageFilesystemAction{Images: []FilesystemImage{{Name: "root", FS: "ext4", Mountpoint: "/"}}}
-
-		require.NoError(t, action.setupMountpoints(context))
-		require.NoFileExists(t, filepath.Join(rootdir, "etc", "fstab"))
-		require.NoFileExists(t, filepath.Join(rootdir, "etc", "kernel", "cmdline"))
-	})
+	require.Equal(t, generateFSTab(action.Images), context.ImageFSTab.String())
+	require.Equal(t, "root=UUID="+action.Images[0].FSUUID, context.ImageKernelRoot)
 
 	t.Run("no mountpoints", func(t *testing.T) {
-		rootdir := t.TempDir()
-		context := &debos.Context{CommonContext: &debos.CommonContext{Rootdir: rootdir}}
-		action := NewImageFilesystemAction()
-		action.Images = []FilesystemImage{{Name: "root", FS: "ext4"}}
+		context := &debos.Context{CommonContext: &debos.CommonContext{}}
+		action := ImageFilesystemAction{Images: []FilesystemImage{{Name: "root", FS: "ext4"}}}
 
-		require.NoError(t, action.setupMountpoints(context))
-		require.NoFileExists(t, filepath.Join(rootdir, "etc", "fstab"))
-		require.NoFileExists(t, filepath.Join(rootdir, "etc", "kernel", "cmdline"))
+		require.NoError(t, action.setupFSTab(context))
+		require.Zero(t, context.ImageFSTab.Len())
+		require.Empty(t, context.ImageKernelRoot)
 	})
+
+	t.Run("mountpoints in more than one action", func(t *testing.T) {
+		context := &debos.Context{CommonContext: &debos.CommonContext{}}
+		first := ImageFilesystemAction{Images: []FilesystemImage{{Name: "root", FS: "ext4", Mountpoint: "/"}}}
+		second := ImageFilesystemAction{Images: []FilesystemImage{{Name: "esp", FS: "vfat", Mountpoint: "/boot/efi"}}}
+
+		require.NoError(t, first.setupFSTab(context))
+		require.ErrorContains(t, second.setupFSTab(context), "only supported in one image-filesystem action")
+	})
+}
+
+func TestImageFilesystemCreateMountpoints(t *testing.T) {
+	rootdir := t.TempDir()
+	context := &debos.Context{CommonContext: &debos.CommonContext{Rootdir: rootdir}}
+	action := ImageFilesystemAction{Images: []FilesystemImage{
+		{Name: "esp", FS: "vfat", Mountpoint: "/boot/efi"},
+		{Name: "ro", FS: "squashfs", Source: "/usr"},
+	}}
+
+	require.NoError(t, action.createMountpoints(context))
+	require.DirExists(t, filepath.Join(rootdir, "boot", "efi"))
+	require.NoDirExists(t, filepath.Join(rootdir, "usr"))
 }
 
 func TestImageFilesystemNestedMountpoints(t *testing.T) {

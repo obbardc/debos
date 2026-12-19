@@ -9,6 +9,12 @@ action requires 'image-partition' action to be executed before it.
 After this action has ran, subsequent actions are executed on the mounted output
 image.
 
+With the 'image-filesystem' action instead of 'image-partition', this action
+only creates the configuration files, for the images with a mountpoint, as
+'image-filesystem' creates the images from the target filesystem directly. It
+has to come before 'image-filesystem' in the recipe then, so that the files are
+part of the images.
+
 	# Yaml syntax:
 	- action: filesystem-deploy
 	  setup-fstab: bool
@@ -18,8 +24,8 @@ image.
 Optional properties:
 
 - setup-fstab -- generate '/etc/fstab' file according to information provided
-by 'image-partition' action. If an existing '/etc/fstab' is present,
-it is overwritten. By default is 'true'.
+by 'image-partition' or 'image-filesystem' action. If an existing '/etc/fstab'
+is present, it is overwritten. By default is 'true'.
 
 - setup-kernel-cmdline -- add location of root partition to '/etc/kernel/cmdline'
 file on target image. By default is 'true'.
@@ -35,6 +41,7 @@ import (
 	"log"
 	"os"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/go-debos/debos"
@@ -59,7 +66,7 @@ func NewFilesystemDeployAction() *FilesystemDeployAction {
 
 func (fd *FilesystemDeployAction) setupFSTab(context *debos.Context) error {
 	if context.ImageFSTab.Len() == 0 {
-		return errors.New("fstab not generated, missing image-partition action?")
+		return errors.New("fstab not generated, missing image-partition or image-filesystem action?")
 	}
 
 	return writeFSTab(context.Rootdir, &context.ImageFSTab)
@@ -135,17 +142,45 @@ func appendKernelCmdline(rootdir string, args ...string) (err error) {
 	return nil
 }
 
+// hasMountedFilesystemImages returns whether image-filesystem actions create
+// images with a mountpoint.
+func hasMountedFilesystemImages(context *debos.Context) bool {
+	return slices.ContainsFunc(context.FilesystemImages, func(img debos.FilesystemImage) bool {
+		return img.Mountpoint != ""
+	})
+}
+
+// Verify checks that the action doesn't come after an image-filesystem action
+// with mountpoints, whose images wouldn't get the configuration files.
+func (fd *FilesystemDeployAction) Verify(context *debos.Context) error {
+	if hasMountedFilesystemImages(context) {
+		return errors.New("filesystem-deploy must come before image-filesystem, as the images contain /etc/fstab and /etc/kernel/cmdline")
+	}
+
+	return nil
+}
+
 // Run runs the filesystem-deploy action.
 func (fd *FilesystemDeployAction) Run(context *debos.Context) error {
-	/* Copying files is actually silly hafd, one has to keep permissions, ACL's
-	 * extended attribute, misc, other. Leave it to cp...
-	 */
-	err := debos.Command{}.Run("deploy to image", "cp", "-a", context.Rootdir+"/.", context.ImageMntDir)
-	if err != nil {
-		return fmt.Errorf("rootfs deploy failed: %w", err)
+	var err error
+
+	switch {
+	case context.ImageMntDir != "":
+		/* Copying files is actually silly hafd, one has to keep permissions, ACL's
+		 * extended attribute, misc, other. Leave it to cp...
+		 */
+		err = debos.Command{}.Run("deploy to image", "cp", "-a", context.Rootdir+"/.", context.ImageMntDir)
+		if err != nil {
+			return fmt.Errorf("rootfs deploy failed: %w", err)
+		}
+		context.Rootdir = context.ImageMntDir
+		context.Origins["filesystem"] = context.ImageMntDir
+	case hasMountedFilesystemImages(context):
+		// image-filesystem creates the images from the target
+		// filesystem, so only the configuration files are needed.
+	default:
+		return errors.New("no image to deploy to, missing image-partition or image-filesystem action?")
 	}
-	context.Rootdir = context.ImageMntDir
-	context.Origins["filesystem"] = context.ImageMntDir
 
 	if fd.SetupFSTab {
 		err = fd.setupFSTab(context)

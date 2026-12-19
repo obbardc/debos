@@ -20,6 +20,18 @@ actions:
       ln -s ../../../etc/hostname ${ROOTDIR}/usr/share/test/link
       ln ${ROOTDIR}/etc/hostname ${ROOTDIR}/usr/share/test/hardlink
 
+  - action: filesystem-deploy
+    description: Set up /etc/fstab and /etc/kernel/cmdline for the images
+    append-kernel-cmdline: quiet
+
+  - action: run
+    description: Add a boot loader entry, as a kernel installation would
+    chroot: false
+    command: |
+      set -e
+      mkdir -p ${ROOTDIR}/boot/efi/loader/entries
+      echo "options $(cat ${ROOTDIR}/etc/kernel/cmdline)" > ${ROOTDIR}/boot/efi/loader/entries/test.conf
+
   - action: image-filesystem
     description: Create filesystem images
     images:
@@ -68,15 +80,15 @@ actions:
       test "$(blkid -o value -s UUID rootfs.img)" = "3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11"
       test "$(blkid -o value -s LABEL rootfs.img)" = "root"
 
-      # /etc/fstab and /etc/kernel/cmdline are set up for the mounted
-      # images, with a generated UUID for data
+      # filesystem-deploy set up /etc/fstab and /etc/kernel/cmdline for the
+      # mounted images, with a generated UUID for data
       data_uuid="$(blkid -o value -s UUID data.img)"
       expected="$(printf 'UUID=%s\t%s\t%s\t%s\t0\t%s\n' \
         3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11 / ext4 defaults 1 \
         1234-ABCD /boot/efi vfat defaults,umask=0077 2 \
         "$data_uuid" /srv/data btrfs defaults 0)"
       test "$(debugfs -R 'cat /etc/fstab' rootfs.img)" = "$expected"
-      test "$(debugfs -R 'cat /etc/kernel/cmdline' rootfs.img)" = "console=ttyS0 root=UUID=3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11"
+      test "$(debugfs -R 'cat /etc/kernel/cmdline' rootfs.img)" = "console=ttyS0 root=UUID=3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11 quiet"
       debugfs -R 'stat /srv/data' rootfs.img | grep 'Type: directory'
 
       # The contents of the mountpoints of other images are left out of the
@@ -89,6 +101,7 @@ actions:
       # vfat: filled from /boot/efi only
       fsck.vfat -n esp.img
       test "$(mtype -i esp.img ::/EFI/BOOT/BOOTX64.EFI)" = "bootloader"
+      test "$(mtype -i esp.img ::/loader/entries/test.conf)" = "options console=ttyS0 root=UUID=3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11 quiet"
       test "$(blkid -o value -s UUID esp.img)" = "1234-ABCD"
       test "$(blkid -o value -s LABEL esp.img)" = "esp"
       if mdir -i esp.img ::/etc; then exit 1; fi

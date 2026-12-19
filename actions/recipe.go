@@ -198,7 +198,7 @@ func (y *YamlAction) UnmarshalYAML(unmarshal func(any) error) error {
 	case "image-partition":
 		y.Action = &ImagePartitionAction{}
 	case "image-filesystem":
-		y.Action = NewImageFilesystemAction()
+		y.Action = &ImageFilesystemAction{}
 	case "image-assemble":
 		y.Action = &ImageAssembleAction{}
 	case "install-deb":
