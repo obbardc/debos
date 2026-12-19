@@ -1,0 +1,100 @@
+{{ $architecture := or .architecture "arm64" }}
+{{ $suite := or .suite "trixie" }}
+{{ $ospack := or .ospack (printf "debian-example-ospack-%s-%s.tar.gz" $suite $architecture) }}
+{{ $image := or .image (printf "debian-example-sd-boot-%s-%s" $suite $architecture) }}
+
+# Bootable UEFI disk image with systemd-boot, made from the ospack of the
+# ospack-debian example, which has to be built first. The filesystems are
+# created as images and then put together into a disk image, so the disk
+# image isn't needed while building, and the filesystem images can be used
+# on their own as well, e.g. for updates.
+#
+# The image-filesystem and image-assemble actions aren't in a debos release
+# yet, so for now run debos from a checkout. To build the ospack and the
+# image, run from the top of the checkout, where both end up:
+#
+#   go run ./cmd/debos doc/examples/ospack-debian/ospack-debian.yaml
+#   go run ./cmd/debos doc/examples/image-debian-sd-boot/image-debian-sd-boot.yaml
+#
+# To check that the image boots, run boot-qemu.sh, which needs
+# qemu-system-aarch64 and the UEFI firmware from qemu-efi-aarch64:
+#
+#   doc/examples/image-debian-sd-boot/boot-qemu.sh debian-example-sd-boot-trixie-arm64.img
+#
+# To boot it and log in as user, with the password user, on the console
+# (Ctrl-a x quits; -snapshot discards changes to the image):
+#
+#   qemu-system-aarch64 -machine virt -cpu cortex-a72 -m 1G -nographic \
+#     -bios /usr/share/AAVMF/AAVMF_CODE.fd -snapshot \
+#     -drive if=virtio,format=raw,file=debian-example-sd-boot-trixie-arm64.img
+
+architecture: {{ $architecture }}
+
+actions:
+  - action: unpack
+    description: Unpack the ospack
+    file: {{ $ospack }}
+
+  # The images are created from the target filesystem by image-filesystem
+  # below, so /etc/fstab and /etc/kernel/cmdline have to be set up before
+  # that, and before the kernel is installed, which uses the command line.
+  - action: filesystem-deploy
+    description: Set up /etc/fstab and /etc/kernel/cmdline
+
+  - action: apt
+    description: Install the kernel and systemd-boot
+    packages:
+      - linux-image-{{ $architecture }}
+      - systemd-boot
+
+  # The ESP isn't mounted while building, so bootctl and kernel-install
+  # can't find it on their own, and the packages' hooks skipped this. The
+  # paths in the boot loader entries are relative to the mount of the ESP,
+  # so install into a temporary mount, given to them in SYSTEMD_ESP_PATH,
+  # and copy that to /boot/efi. As the image is used on many machines, the
+  # boot loader entries are named after the OS rather than the machine ID,
+  # and no random seed is put in the ESP.
+  - action: run
+    description: Install systemd-boot and the kernel into the ESP
+    chroot: true
+    command: |
+      set -e
+      esp="$(mktemp -d)"
+      mount -t tmpfs tmpfs "$esp"
+      export SYSTEMD_ESP_PATH="$esp"
+      bootctl install --no-variables --entry-token=os-id --make-entry-directory=yes --random-seed=no
+      for kernel in /boot/vmlinuz-*; do
+        version="${kernel#/boot/vmlinuz-}"
+        kernel-install add "$version" "$kernel" "/boot/initrd.img-$version"
+      done
+      mkdir -p /boot/efi
+      cp -r "$esp"/. /boot/efi/
+      umount "$esp"
+      rmdir "$esp"
+
+  - action: image-filesystem
+    description: Create the filesystem images
+    images:
+      - name: esp
+        destination: {{ $image }}-esp.img
+        fs: vfat
+        size: 256MiB
+        mountpoint: /boot/efi
+        options: [umask=0077]
+      - name: root
+        destination: {{ $image }}-root.img
+        fs: ext4
+        size: 2GiB
+        mountpoint: /
+
+  - action: image-assemble
+    description: Assemble the disk image
+    imagename: {{ $image }}.img
+    partitiontype: gpt
+    partitions:
+      - image: esp
+        parttype: esp
+        start: 1MiB
+      - image: root
+        parttype: root
+        start: 257MiB
