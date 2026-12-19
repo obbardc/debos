@@ -70,9 +70,11 @@ Optional properties:
 Defaults to the image name with the suffix ".img".
 
 - source -- directory in the target filesystem to fill the image from.
-Defaults to the mountpoint, or to '/' if the image has no mountpoint. Files
-under directories which are put into other images, e.g. /boot/efi, are not
-excluded.
+Defaults to the mountpoint, or to '/' if the image has no mountpoint. The
+contents of the mountpoints of other images below the source are left out,
+e.g. /boot/efi in an image of '/', keeping only the empty directories to mount
+them on. Directories put into other images which have no mountpoint are not
+left out.
 
 - mountpoint -- path in the target filesystem where the image is mounted. The
 image gets an entry in '/etc/fstab' using its filesystem UUID, which is
@@ -124,6 +126,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/go-debos/debos"
 	"github.com/google/uuid"
@@ -414,7 +417,114 @@ func copyToFat(name, source, dest string) error {
 	return nil
 }
 
-func (img *FilesystemImage) create(context *debos.Context) error {
+// isBelow returns whether the absolute path p is strictly below dir.
+func isBelow(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, "../")
+}
+
+// nestedMountpoints returns the mountpoints of other images below the source
+// of img, leaving out those below another one of them.
+func (img *FilesystemImage) nestedMountpoints(images []debos.FilesystemImage) []string {
+	source := path.Clean("/" + img.Source)
+
+	var nested []string
+	for _, other := range images {
+		if other.Name != img.Name && other.Mountpoint != "" && isBelow(other.Mountpoint, source) {
+			nested = append(nested, other.Mountpoint)
+		}
+	}
+
+	// Parents sort before their children
+	slices.Sort(nested)
+
+	var top []string
+	for _, m := range nested {
+		if len(top) == 0 || !isBelow(m, top[len(top)-1]) {
+			top = append(top, m)
+		}
+	}
+
+	return top
+}
+
+// hideMountpoints moves the given mountpoints in the target filesystem aside
+// to the scratch directory and puts empty directories with the same
+// ownership and permissions in their place, so that the files of other
+// images don't end up in this one as well. The returned function moves them
+// back.
+func hideMountpoints(context *debos.Context, mountpoints []string) (func() error, error) {
+	if len(mountpoints) == 0 {
+		return func() error { return nil }, nil
+	}
+
+	aside, err := os.MkdirTemp(context.Scratchdir, "image-filesystem-")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create directory to hide mountpoints in: %w", err)
+	}
+
+	type hiddenDir struct{ dir, moved string }
+	var hidden []hiddenDir
+
+	restore := func() error {
+		var errs []error
+		for _, h := range slices.Backward(hidden) {
+			if err := os.Remove(h.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("failed to remove empty mountpoint %s: %w", h.dir, err))
+
+				continue
+			}
+			if err := os.Rename(h.moved, h.dir); err != nil {
+				errs = append(errs, fmt.Errorf("failed to restore mountpoint %s: %w", h.dir, err))
+			}
+		}
+		if len(errs) == 0 {
+			if err := os.Remove(aside); err != nil {
+				errs = append(errs, fmt.Errorf("failed to remove %s: %w", aside, err))
+			}
+		}
+
+		return errors.Join(errs...)
+	}
+
+	for idx, m := range mountpoints {
+		dir := path.Join(context.Rootdir, m)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("failed to stat mountpoint %s: %w", m, err), restore())
+		}
+		if !info.IsDir() {
+			return nil, errors.Join(fmt.Errorf("mountpoint %s is not a directory", m), restore())
+		}
+
+		moved := path.Join(aside, strconv.Itoa(idx))
+		if err := os.Rename(dir, moved); err != nil {
+			return nil, errors.Join(fmt.Errorf("failed to move mountpoint %s aside: %w", m, err), restore())
+		}
+		hidden = append(hidden, hiddenDir{dir, moved})
+
+		err = os.Mkdir(dir, 0o700)
+		if err == nil {
+			if st, ok := info.Sys().(*syscall.Stat_t); ok {
+				err = os.Lchown(dir, int(st.Uid), int(st.Gid))
+			}
+		}
+		if err == nil {
+			err = os.Chmod(dir, info.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky))
+		}
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("failed to create empty mountpoint %s: %w", m, err), restore())
+		}
+	}
+
+	return restore, nil
+}
+
+func (img *FilesystemImage) create(context *debos.Context) (err error) {
 	// Clean the path as if it was absolute, so it can't escape the root
 	source := path.Join(context.Rootdir, path.Clean("/"+img.Source))
 	info, err := os.Stat(source)
@@ -444,6 +554,14 @@ func (img *FilesystemImage) create(context *debos.Context) error {
 			return fmt.Errorf("failed to close image %s: %w", dest, err)
 		}
 	}
+
+	restore, err := hideMountpoints(context, img.nestedMountpoints(context.FilesystemImages))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, restore())
+	}()
 
 	if err := (debos.Command{}).Run("formatting image "+img.Name, img.mkfsCommand(source, dest, context.SectorSize)...); err != nil {
 		return fmt.Errorf("failed to create image %s: %w", img.Name, err)

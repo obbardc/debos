@@ -13,6 +13,7 @@ actions:
       echo test-host > ${ROOTDIR}/etc/hostname
       echo console=ttyS0 > ${ROOTDIR}/etc/kernel/cmdline
       echo bootloader > ${ROOTDIR}/boot/efi/EFI/BOOT/BOOTX64.EFI
+      chmod 0700 ${ROOTDIR}/boot/efi
       echo owned > ${ROOTDIR}/usr/share/test/owned
       chown 1234:5678 ${ROOTDIR}/usr/share/test/owned
       chmod 0640 ${ROOTDIR}/usr/share/test/owned
@@ -77,6 +78,13 @@ actions:
       test "$(debugfs -R 'cat /etc/fstab' rootfs.img)" = "$expected"
       test "$(debugfs -R 'cat /etc/kernel/cmdline' rootfs.img)" = "console=ttyS0 root=UUID=3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11"
       debugfs -R 'stat /srv/data' rootfs.img | grep 'Type: directory'
+
+      # The contents of the mountpoints of other images are left out of the
+      # root image, keeping the empty mountpoints, and are back in place in
+      # the target filesystem afterwards
+      debugfs -R 'stat /boot/efi' rootfs.img | grep -E 'Type: directory +Mode: +0700'
+      debugfs -R 'stat /boot/efi/EFI' rootfs.img 2>&1 | grep 'File not found'
+      test "$(cat ${ROOTDIR}/boot/efi/EFI/BOOT/BOOTX64.EFI)" = "bootloader"
 
       # vfat: filled from /boot/efi only
       fsck.vfat -n esp.img

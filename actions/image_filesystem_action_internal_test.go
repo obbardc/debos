@@ -77,3 +77,61 @@ func TestImageFilesystemSetupMountpoints(t *testing.T) {
 		require.NoFileExists(t, filepath.Join(rootdir, "etc", "kernel", "cmdline"))
 	})
 }
+
+func TestImageFilesystemNestedMountpoints(t *testing.T) {
+	images := []debos.FilesystemImage{
+		{Name: "root", Mountpoint: "/"},
+		{Name: "boot", Mountpoint: "/boot"},
+		{Name: "esp", Mountpoint: "/boot/efi"},
+		{Name: "bootx", Mountpoint: "/bootx"},
+		{Name: "data", Mountpoint: "/srv/data"},
+		{Name: "ro"},
+	}
+
+	tests := []struct {
+		image    FilesystemImage
+		expected []string
+	}{
+		{FilesystemImage{Name: "root", Source: "/"}, []string{"/boot", "/bootx", "/srv/data"}},
+		{FilesystemImage{Name: "boot", Source: "/boot"}, []string{"/boot/efi"}},
+		{FilesystemImage{Name: "esp", Source: "/boot/efi"}, nil},
+		{FilesystemImage{Name: "ro", Source: "srv"}, []string{"/srv/data"}},
+	}
+
+	for _, tc := range tests {
+		require.Equal(t, tc.expected, tc.image.nestedMountpoints(images), tc.image.Name)
+	}
+}
+
+func TestImageFilesystemHideMountpoints(t *testing.T) {
+	scratchdir := t.TempDir()
+	rootdir := filepath.Join(scratchdir, "root")
+	esp := filepath.Join(rootdir, "boot", "efi")
+	require.NoError(t, os.MkdirAll(filepath.Join(esp, "EFI"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(esp, "EFI", "BOOTX64.EFI"), []byte("bootloader"), 0o644))
+	require.NoError(t, os.Chmod(esp, 0o700))
+
+	context := &debos.Context{CommonContext: &debos.CommonContext{Rootdir: rootdir, Scratchdir: scratchdir}}
+	restore, err := hideMountpoints(context, []string{"/boot/efi", "/missing"})
+	require.NoError(t, err)
+
+	// The mountpoint is empty, with the same permissions
+	entries, err := os.ReadDir(esp)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	info, err := os.Stat(esp)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+
+	require.NoError(t, restore())
+
+	content, err := os.ReadFile(filepath.Join(esp, "EFI", "BOOTX64.EFI"))
+	require.NoError(t, err)
+	require.Equal(t, "bootloader", string(content))
+
+	// Nothing is left behind in the scratch directory
+	entries, err = os.ReadDir(scratchdir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, "root", entries[0].Name())
+}
