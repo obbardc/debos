@@ -98,3 +98,10 @@ actions:
       - image: root
         parttype: root
         start: 257MiB
+
+  # zstd keeps the uncompressed images, so the disk image can still be
+  # booted as it is.
+  - action: run
+    description: Compress the images
+    postprocess: true
+    command: zstd -f -T0 {{ $image }}.img {{ $image }}-esp.img {{ $image }}-root.img
