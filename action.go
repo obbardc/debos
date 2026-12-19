@@ -25,6 +25,14 @@ type Partition struct {
 	DevicePath string
 }
 
+// FilesystemImage describes a filesystem image created by the
+// image-filesystem action, for usage by other actions.
+type FilesystemImage struct {
+	Name string
+	Path string // Relative to the artifact directory
+	Size int64  // Zero if the image is sized to fit its contents
+}
+
 // CommonContext holds the state shared by every Context of a run, including
 // the ones created for sub-recipes.
 type CommonContext struct {
@@ -44,6 +52,9 @@ type CommonContext struct {
 	PrintRecipe     bool
 	Verbose         bool
 	Strict          bool
+
+	// Filesystem images created by image-filesystem actions
+	FilesystemImages []FilesystemImage
 }
 
 // Context is the per-recipe view of a run: the shared CommonContext plus the
