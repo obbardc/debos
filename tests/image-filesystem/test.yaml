@@ -9,8 +9,9 @@ actions:
     chroot: false
     command: |
       set -e
-      mkdir -p ${ROOTDIR}/etc ${ROOTDIR}/boot/efi/EFI/BOOT ${ROOTDIR}/usr/share/test
+      mkdir -p ${ROOTDIR}/etc/kernel ${ROOTDIR}/boot/efi/EFI/BOOT ${ROOTDIR}/usr/share/test
       echo test-host > ${ROOTDIR}/etc/hostname
+      echo console=ttyS0 > ${ROOTDIR}/etc/kernel/cmdline
       echo bootloader > ${ROOTDIR}/boot/efi/EFI/BOOT/BOOTX64.EFI
       echo owned > ${ROOTDIR}/usr/share/test/owned
       chown 1234:5678 ${ROOTDIR}/usr/share/test/owned
@@ -24,17 +25,21 @@ actions:
       - name: esp
         fs: vfat
         size: 320MiB
-        source: /boot/efi
+        mountpoint: /boot/efi
+        options: [umask=0077]
         fsuuid: 1234ABCD
       - name: root
         destination: rootfs.img
         fs: ext4
         size: 64MiB
+        mountpoint: /
         fsuuid: 3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11
       - name: data
         fs: btrfs
         size: 128MiB
         source: /usr/share/test
+        mountpoint: /srv/data
+        fsck: false
       - name: ro
         fs: squashfs
         source: /usr
@@ -61,6 +66,17 @@ actions:
       debugfs -R 'stat /etc/hostname' rootfs.img | grep -E 'Links: 2'
       test "$(blkid -o value -s UUID rootfs.img)" = "3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11"
       test "$(blkid -o value -s LABEL rootfs.img)" = "root"
+
+      # /etc/fstab and /etc/kernel/cmdline are set up for the mounted
+      # images, with a generated UUID for data
+      data_uuid="$(blkid -o value -s UUID data.img)"
+      expected="$(printf 'UUID=%s\t%s\t%s\t%s\t0\t%s\n' \
+        3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11 / ext4 defaults 1 \
+        1234-ABCD /boot/efi vfat defaults,umask=0077 2 \
+        "$data_uuid" /srv/data btrfs defaults 0)"
+      test "$(debugfs -R 'cat /etc/fstab' rootfs.img)" = "$expected"
+      test "$(debugfs -R 'cat /etc/kernel/cmdline' rootfs.img)" = "console=ttyS0 root=UUID=3ed8a1d9-3a2c-4b5e-8a6f-2b0c2e7b4c11"
+      debugfs -R 'stat /srv/data' rootfs.img | grep 'Type: directory'
 
       # vfat: filled from /boot/efi only
       fsck.vfat -n esp.img

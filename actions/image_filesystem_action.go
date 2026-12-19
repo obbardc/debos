@@ -15,6 +15,8 @@ disks with the sector size of the recipe.
 
 	# Yaml syntax:
 	- action: image-filesystem
+	  setup-fstab: bool
+	  setup-kernel-cmdline: bool
 	  images:
 	    <list of images>
 
@@ -23,6 +25,17 @@ Mandatory properties:
 - images -- list of filesystem images to create, at least one is needed.
 Image properties are described below.
 
+Optional properties:
+
+- setup-fstab -- generate '/etc/fstab' in the target filesystem from the
+mountpoints of the images, before the images are created. If an existing
+'/etc/fstab' is present, it is overwritten. Only done if at least one image
+has a mountpoint. By default is 'true'.
+
+- setup-kernel-cmdline -- add the root filesystem, i.e. the image with the
+mountpoint '/', to '/etc/kernel/cmdline' in the target filesystem. By default
+is 'true'.
+
 	# Yaml syntax for the images list:
 	  images:
 	    - name: image name
@@ -30,6 +43,9 @@ Image properties are described below.
 	      fs: filesystem
 	      size: size
 	      source: directory
+	      mountpoint: path
+	      options: list of options
+	      fsck: bool
 	      fslabel: filesystem label
 	      fsuuid: string
 	      mkfsoptions: list of extra mkfs arguments
@@ -54,8 +70,22 @@ Optional properties:
 Defaults to the image name with the suffix ".img".
 
 - source -- directory in the target filesystem to fill the image from.
-Defaults to '/'. Files under directories which are put into other images,
-e.g. /boot/efi, are not excluded.
+Defaults to the mountpoint, or to '/' if the image has no mountpoint. Files
+under directories which are put into other images, e.g. /boot/efi, are not
+excluded.
+
+- mountpoint -- path in the target filesystem where the image is mounted. The
+image gets an entry in '/etc/fstab' using its filesystem UUID, which is
+generated if 'fsuuid' isn't set. The mountpoint directory is created in the
+target filesystem if it doesn't exist. Must be unique. Not supported for
+'squashfs', which has no UUID.
+
+- options -- list of options to be added to the entry of the image in
+'/etc/fstab'. Only allowed if 'mountpoint' is set.
+
+- fsck -- if set to `false`, then set fs_passno (man fstab) to 0 meaning no
+filesystem checks at boot time. By default is set to `true` allowing checks on
+boot.
 
 - fslabel -- label for the filesystem. Defaults to the name of the image. Not
 supported for 'squashfs'.
@@ -67,30 +97,36 @@ number.
 - mkfsoptions -- list of additional arguments passed as-is to the mkfs
 command, after the arguments debos sets itself.
 
-	# Example: ESP and root filesystem images
+	# Example: ESP and root filesystem images, with /etc/fstab and
+	# /etc/kernel/cmdline set up for them
 	- action: image-filesystem
 	  images:
 	    - name: esp
 	      fs: vfat
 	      size: 256MiB
-	      source: /boot/efi
+	      mountpoint: /boot/efi
 	    - name: root
 	      destination: rootfs.img
 	      fs: ext4
 	      size: 4GiB
+	      mountpoint: /
 */
 package actions
 
 import (
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/go-debos/debos"
+	"github.com/google/uuid"
 )
 
 // FilesystemImage describes an image created by the image-filesystem action.
@@ -100,6 +136,9 @@ type FilesystemImage struct {
 	FS          string
 	Size        string
 	Source      string
+	Mountpoint  string
+	Options     []string
+	Fsck        bool `yaml:"fsck"`
 	FSLabel     string
 	FSUUID      string
 	MkfsOptions []string
@@ -107,11 +146,31 @@ type FilesystemImage struct {
 	size int64
 }
 
+// UnmarshalYAML decodes an image from the recipe, with fsck enabled by
+// default.
+func (img *FilesystemImage) UnmarshalYAML(unmarshal func(any) error) error {
+	type rawImage FilesystemImage
+	raw := rawImage{Fsck: true}
+	if err := unmarshal(&raw); err != nil {
+		return err
+	}
+	*img = FilesystemImage(raw)
+
+	return nil
+}
+
 // ImageFilesystemAction implements the image-filesystem action.
 type ImageFilesystemAction struct {
 	debos.BaseAction `yaml:",inline"`
 
-	Images []FilesystemImage
+	SetupFSTab         bool `yaml:"setup-fstab"`
+	SetupKernelCmdline bool `yaml:"setup-kernel-cmdline"`
+	Images             []FilesystemImage
+}
+
+// NewImageFilesystemAction returns a new ImageFilesystemAction.
+func NewImageFilesystemAction() *ImageFilesystemAction {
+	return &ImageFilesystemAction{SetupFSTab: true, SetupKernelCmdline: true}
 }
 
 func isFatFS(fs string) bool {
@@ -152,6 +211,24 @@ func (img *FilesystemImage) verify(context *debos.Context) error {
 		}
 	}
 
+	if img.Mountpoint != "" {
+		if !path.IsAbs(img.Mountpoint) {
+			return fmt.Errorf("mountpoint %s of image %s must be an absolute path", img.Mountpoint, img.Name)
+		}
+		img.Mountpoint = path.Clean(img.Mountpoint)
+
+		for _, other := range context.FilesystemImages {
+			if other.Mountpoint == img.Mountpoint {
+				return fmt.Errorf("mountpoint %s is used by multiple images", img.Mountpoint)
+			}
+		}
+	} else if len(img.Options) > 0 {
+		return fmt.Errorf("options set for image %s which has no mountpoint", img.Name)
+	}
+
+	if img.Source == "" {
+		img.Source = img.Mountpoint
+	}
 	if img.Source == "" {
 		img.Source = "/"
 	}
@@ -169,6 +246,12 @@ func (img *FilesystemImage) verify(context *debos.Context) error {
 	case img.FS == "squashfs":
 		if img.FSLabel != "" {
 			return fmt.Errorf("fslabel is not supported for filesystem %s", img.FS)
+		}
+		// TODO: squashfs has neither a UUID nor a label, so it could only
+		// be referred to by its partition (PARTUUID or PARTLABEL), which
+		// isn't known until image-assemble runs after the build.
+		if img.Mountpoint != "" {
+			return fmt.Errorf("mountpoint is not supported for filesystem %s, which has no UUID", img.FS)
 		}
 	case img.FS == "":
 		return fmt.Errorf("image %s missing fs type", img.Name)
@@ -238,9 +321,10 @@ func (a *ImageFilesystemAction) Verify(context *debos.Context) error {
 		}
 
 		context.FilesystemImages = append(context.FilesystemImages, debos.FilesystemImage{
-			Name: img.Name,
-			Path: img.Destination,
-			Size: img.size,
+			Name:       img.Name,
+			Path:       img.Destination,
+			Size:       img.size,
+			Mountpoint: img.Mountpoint,
 		})
 	}
 
@@ -372,8 +456,127 @@ func (img *FilesystemImage) create(context *debos.Context) error {
 	return nil
 }
 
+// generateUUID returns a random filesystem UUID in the format mkfs takes for
+// the filesystem.
+func (img *FilesystemImage) generateUUID() (string, error) {
+	if !isFatFS(img.FS) {
+		return uuid.NewString(), nil
+	}
+
+	id := make([]byte, 4)
+	if _, err := rand.Read(id); err != nil {
+		return "", fmt.Errorf("failed to generate volume ID: %w", err)
+	}
+
+	return hex.EncodeToString(id), nil
+}
+
+// fstabUUID returns the filesystem UUID in the form blkid and udev report it,
+// which /etc/fstab must use.
+func (img *FilesystemImage) fstabUUID() string {
+	if isFatFS(img.FS) {
+		return strings.ToUpper(img.FSUUID[:4] + "-" + img.FSUUID[4:])
+	}
+
+	return strings.ToLower(img.FSUUID)
+}
+
+// generateFSTab returns the /etc/fstab entries for the images with a
+// mountpoint, parents before their children.
+func generateFSTab(images []FilesystemImage) string {
+	var mounted []FilesystemImage
+	for _, img := range images {
+		if img.Mountpoint != "" {
+			mounted = append(mounted, img)
+		}
+	}
+
+	slices.SortStableFunc(mounted, func(a, b FilesystemImage) int {
+		depth := func(m string) int {
+			if m == "/" {
+				return 0
+			}
+
+			return strings.Count(m, "/")
+		}
+
+		return depth(a.Mountpoint) - depth(b.Mountpoint)
+	})
+
+	var fstab strings.Builder
+	for _, img := range mounted {
+		options := append([]string{"defaults"}, img.Options...)
+
+		passno := 0
+		if img.Fsck {
+			passno = 2
+			if img.Mountpoint == "/" {
+				passno = 1
+			}
+		}
+
+		fsType := img.FS
+		if isFatFS(img.FS) {
+			fsType = "vfat"
+		}
+
+		fmt.Fprintf(&fstab, "UUID=%s\t%s\t%s\t%s\t0\t%d\n",
+			img.fstabUUID(), img.Mountpoint, fsType, strings.Join(options, ","), passno)
+	}
+
+	return fstab.String()
+}
+
+// setupMountpoints picks the UUIDs of the images with a mountpoint, creates
+// the mountpoints and sets up /etc/fstab and /etc/kernel/cmdline in the
+// target filesystem, which must happen before the images are created.
+func (a *ImageFilesystemAction) setupMountpoints(context *debos.Context) error {
+	var root *FilesystemImage
+	for idx := range a.Images {
+		img := &a.Images[idx]
+		if img.Mountpoint == "" {
+			continue
+		}
+
+		if img.FSUUID == "" {
+			id, err := img.generateUUID()
+			if err != nil {
+				return err
+			}
+			img.FSUUID = id
+		}
+
+		mountpoint := path.Join(context.Rootdir, img.Mountpoint)
+		if err := os.MkdirAll(mountpoint, 0o755); err != nil {
+			return fmt.Errorf("failed to create mountpoint %s: %w", img.Mountpoint, err)
+		}
+
+		if img.Mountpoint == "/" {
+			root = img
+		}
+	}
+
+	if fstab := generateFSTab(a.Images); a.SetupFSTab && fstab != "" {
+		if err := writeFSTab(context.Rootdir, strings.NewReader(fstab)); err != nil {
+			return err
+		}
+	}
+
+	if a.SetupKernelCmdline && root != nil {
+		if err := appendKernelCmdline(context.Rootdir, "root=UUID="+root.fstabUUID()); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // Run creates the filesystem images.
 func (a *ImageFilesystemAction) Run(context *debos.Context) error {
+	if err := a.setupMountpoints(context); err != nil {
+		return err
+	}
+
 	for idx := range a.Images {
 		if err := a.Images[idx].create(context); err != nil {
 			return err

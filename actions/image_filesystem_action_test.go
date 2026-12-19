@@ -24,6 +24,10 @@ func TestImageFilesystemVerify(t *testing.T) {
 		{name: "label too long", image: actions.FilesystemImage{Name: "efi-system-part", FS: "vfat", Size: "64MiB"}, err: "too long"},
 		{name: "absolute destination", image: actions.FilesystemImage{Name: "root", FS: "ext4", Size: "1GiB", Destination: "/tmp/root.img"}, err: "relative"},
 		{name: "squashfs label", image: actions.FilesystemImage{Name: "ro", FS: "squashfs", FSLabel: "ro"}, err: "fslabel is not supported"},
+		{name: "mountpoint", image: actions.FilesystemImage{Name: "esp", FS: "vfat", Size: "256MiB", Mountpoint: "/boot/efi/", Options: []string{"umask=0077"}}},
+		{name: "relative mountpoint", image: actions.FilesystemImage{Name: "esp", FS: "vfat", Size: "256MiB", Mountpoint: "boot/efi"}, err: "must be an absolute path"},
+		{name: "squashfs mountpoint", image: actions.FilesystemImage{Name: "ro", FS: "squashfs", Mountpoint: "/usr"}, err: "mountpoint is not supported"},
+		{name: "options without mountpoint", image: actions.FilesystemImage{Name: "root", FS: "ext4", Size: "1GiB", Options: []string{"ro"}}, err: "no mountpoint"},
 	}
 
 	for _, tc := range tests {
@@ -40,6 +44,28 @@ func TestImageFilesystemVerify(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("source defaults to mountpoint", func(t *testing.T) {
+		context := &debos.Context{CommonContext: &debos.CommonContext{}, SectorSize: 512}
+		action := actions.ImageFilesystemAction{Images: []actions.FilesystemImage{
+			{Name: "esp", FS: "vfat", Size: "256MiB", Mountpoint: "/boot/efi/"},
+			{Name: "root", FS: "ext4", Size: "1GiB"},
+		}}
+
+		require.NoError(t, action.Verify(context))
+		require.Equal(t, "/boot/efi", action.Images[0].Source)
+		require.Equal(t, "/", action.Images[1].Source)
+		require.Equal(t, "/boot/efi", context.FilesystemImages[0].Mountpoint)
+	})
+
+	t.Run("duplicate mountpoints across actions", func(t *testing.T) {
+		context := &debos.Context{CommonContext: &debos.CommonContext{}, SectorSize: 512}
+		first := actions.ImageFilesystemAction{Images: []actions.FilesystemImage{{Name: "root", FS: "ext4", Size: "1GiB", Mountpoint: "/"}}}
+		second := actions.ImageFilesystemAction{Images: []actions.FilesystemImage{{Name: "other", FS: "btrfs", Size: "1GiB", Mountpoint: "/"}}}
+
+		require.NoError(t, first.Verify(context))
+		require.ErrorContains(t, second.Verify(context), "mountpoint / is used by multiple images")
+	})
 
 	t.Run("duplicate names across actions", func(t *testing.T) {
 		context := &debos.Context{CommonContext: &debos.CommonContext{}, SectorSize: 512}

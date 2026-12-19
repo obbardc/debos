@@ -28,9 +28,10 @@ type Partition struct {
 // FilesystemImage describes a filesystem image created by the
 // image-filesystem action, for usage by other actions.
 type FilesystemImage struct {
-	Name string
-	Path string // Relative to the artifact directory
-	Size int64  // Zero if the image is sized to fit its contents
+	Name       string
+	Path       string // Relative to the artifact directory
+	Size       int64  // Zero if the image is sized to fit its contents
+	Mountpoint string // Empty if the image isn't mounted in the target
 }
 
 // CommonContext holds the state shared by every Context of a run, including
